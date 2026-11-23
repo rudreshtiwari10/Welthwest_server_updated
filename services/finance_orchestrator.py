@@ -53,6 +53,16 @@ class FinanceOrchestrator:
         'STOCK', 'SHARE', 'PRICE', 'CHART', 'DATA', 'LAST', 'DAYS',
         'WEEK', 'YEAR', 'MONTH', 'NEWS', 'HELP', 'ABOUT', 'WITH',
         'ANALYSE', 'ANALYZE', 'ANALYSIS', 'TECHNICAL',
+        # Generic English words that collide with single-token NSE map keys and
+        # get mis-resolved to an unrelated stock (e.g. "global cues" -> GLOBAL,
+        # "next year" -> NEXTMEDIA, "first job" -> IMPAL). These are never how a
+        # user names a *specific* company, so skipping them improves precision.
+        # NOTE: deliberately excludes words that are legitimate parts of common
+        # tickers (BANK, POWER, MOTORS, FINANCE, AUTO, LIFE...) — blacklisting
+        # those breaks real queries like "HDFC Bank" and "Tata Motors".
+        'GLOBAL', 'INDIA', 'WONDER', 'HAPPY', 'WORLD', 'TODAY', 'FIRST',
+        'START', 'ECONOMY', 'SECTOR', 'SINCE', 'ONLY', 'MORE', 'NEXT',
+        'OUTLOOK', 'CUES', 'GOOD', 'GREAT', 'RIGHT', 'LONG', 'TERM',
     }
 
     def __init__(self):
@@ -175,46 +185,78 @@ Handling data errors:
         if any(keyword in query_lower for keyword in screener_keywords):
             return 'screener'
 
+        # Resolve any genuine stock symbol ONCE, using the (now strict) extractor.
+        # A symbol only counts when the extractor is confident — it no longer
+        # invents a `.NS` ticker out of ordinary words, so `has_stock_symbol`
+        # here means "the user really named a listed company".
+        has_stock_symbol = len(self.extract_symbols(query)) > 0
+
         # Technical analysis patterns
-        ta_keywords = ['rsi', 'macd', 'moving average', 'sma', 'ema', 'bollinger', 'indicator', 'chart', 'technical analysis', 'analyze']
+        ta_keywords = ['rsi', 'macd', 'moving average', 'sma', 'ema', 'bollinger',
+                       'indicator', 'chart', 'technical analysis', 'analyze', 'analyse',
+                       'support', 'resistance', 'candlestick', 'trend', 'breakout']
         ta_verbs = ['show', 'display', 'plot', 'draw', 'calculate']
+        # Trade intent ("should I buy RELIANCE?") — answer with data-backed context.
+        trade_keywords = ['buy', 'sell', 'short', 'hold', 'enter', 'exit', 'book profit']
         has_ta_keyword = any(keyword in query_lower for keyword in ta_keywords)
         has_ta_verb = any(verb in query_lower for verb in ta_verbs)
+        has_trade_intent = any(re.search(r'\b' + k + r'\b', query_lower) for k in trade_keywords)
 
-        # Check for stock symbols (exclude common words)
-        potential_symbols = [s for s in re.findall(r'\b[A-Z]{2,5}\b', query.upper()) if s not in self.COMMON_WORDS]
-        has_stock_symbol = len(potential_symbols) > 0
+        # Stock price patterns
+        price_keywords = ['price', 'quote', 'current price', 'trading at', 'stock price',
+                          'worth', 'value of', 'ltp', 'market price', 'share price']
+        has_price_intent = any(keyword in query_lower for keyword in price_keywords)
 
-        # Only classify as technical_analysis if BOTH keywords AND clear symbols exist
-        if (has_ta_keyword or has_ta_verb) and has_stock_symbol and len(potential_symbols) > 0:
+        # Educational / advisory intent — conceptual questions and "how do I..."
+        # style queries. These must be caught BEFORE any symbol-based routing so a
+        # stray capitalised word can never drag them into a yfinance lookup.
+        explain_phrases = [
+            'what is', 'what are', 'what does', "what's", 'explain', 'define',
+            'difference between', 'how do', 'how does', 'how to', 'how can',
+            'how should', 'how much', 'tell me about', 'why do', 'why does',
+            'meaning of', 'guide to', 'should i', 'is it good', 'is it a good',
+            'which are', 'which is', 'best ', 'top ', 'recommend', 'suggest',
+            'compare', 'pros and cons', 'help me understand',
+        ]
+        finance_topics = [
+            'ipo', 'grey market', 'gmp', 'mutual fund', 'sip ', ' sip', 'elss',
+            'etf', 'index fund', 'nps', 'ppf', 'fixed deposit', ' fd ', 'bond',
+            'debenture', 'dividend', 'pe ratio', 'p/e', 'market cap', 'tax', '80c',
+            'capital gain', 'f&o', 'futures', 'option', 'derivative', 'hedge',
+            'portfolio', 'diversif', 'asset allocation', 'repo rate', 'inflation',
+            'gdp', 'budget', 'demat', 'brokerage', 'compounding', 'emergency fund',
+            'insurance', 'annuity', 'bluechip', 'blue chip', 'small cap', 'mid cap',
+            'large cap', 'smallcap', 'midcap', 'largecap', 'penny stock', 'stop loss',
+            'short selling', 'margin', 'leverage', 'invest', 'saving', 'retire',
+            'wealth', 'finance', 'economy', 'interest rate',
+        ]
+        has_explain_phrase = any(p in query_lower for p in explain_phrases)
+        has_finance_topic = any(t in query_lower for t in finance_topics)
+
+        # 1) Technical analysis — real symbol AND (TA signal OR trade intent)
+        if has_stock_symbol and (has_ta_keyword or has_ta_verb or has_trade_intent):
             return 'technical_analysis'
 
-        # Stock price patterns - require explicit stock mention
-        price_keywords = ['price', 'quote', 'current price', 'trading at', 'stock price', 'worth', 'value of']
-        if any(keyword in query_lower for keyword in price_keywords) and has_stock_symbol and len(potential_symbols) > 0:
+        # 2) Stock price — real symbol AND an explicit price question
+        if has_stock_symbol and has_price_intent:
             return 'stock_price'
 
-        # News analysis patterns
+        # 3) News / market updates
         news_keywords = ['news', 'headlines', 'latest', 'sentiment', 'market news', 'announcement']
         if any(keyword in query_lower for keyword in news_keywords):
             return 'news_analysis'
 
-        # Finance explanation patterns
-        explanation_patterns = [
-            ('what is', 'what are', 'explain', 'how does', 'how do', 'tell me about'),
-            ('option', 'derivative', 'stock', 'bond', 'etf', 'mutual fund', 'dividend', 'pe ratio', 'market cap')
-        ]
-        has_question = any(pattern in query_lower for pattern in explanation_patterns[0])
-        has_finance_term = any(term in query_lower for term in explanation_patterns[1])
-
-        if has_question and has_finance_term:
+        # 4) Educational / advisory — concept or "how do I..." questions.
+        #    A finance assistant should treat a bare conceptual question
+        #    ("what is RSI?") as finance even without a topic keyword.
+        if has_explain_phrase or has_finance_topic:
             return 'finance_explanation'
 
-        # Default to technical analysis if stock symbol present
+        # 5) A plainly-named stock with no other intent → give a price snapshot
         if has_stock_symbol:
-            return 'technical_analysis'
+            return 'stock_price'
 
-        # Otherwise general
+        # Otherwise general (greetings, off-topic, small talk)
         return 'general'
 
     def extract_symbols(self, query: str) -> List[str]:
@@ -244,16 +286,32 @@ Handling data errors:
         ns_symbols = re.findall(r'\b([A-Z&-]+\.(?:NS|BO))\b', query_upper)
         symbols.extend(ns_symbols)
 
-        # Step 2: match known company names / NSE symbols via the dynamic map
-        # Check multi-word company names first (longer matches take priority)
+        # Step 2: match known company names / NSE symbols via the dynamic map.
+        # Check multi-word company names first (longer matches take priority).
+        # Use WORD-BOUNDARY matching, not raw substring: a bare `in` check matches
+        # a ticker inside an ordinary word (e.g. "TI" inside "secTIon", "HAL" inside
+        # "sHALl"), which is how plain-English questions got mis-resolved to stocks.
+        query_tokens = set(re.findall(r'\b[A-Z][A-Z&.-]{1,}\b', query_upper))
         for name, ticker in sorted(nse_map.items(), key=lambda x: -len(x[0])):
-            if name in query_upper and ticker not in symbols:
+            if len(name) < 2 or name in self.COMMON_WORDS or ticker in symbols:
+                continue
+            # Single-token keys: require an exact standalone token match.
+            # Multi-word names: require a word-boundary phrase match.
+            if ' ' in name:
+                matched = re.search(r'\b' + re.escape(name) + r'\b', query_upper) is not None
+            else:
+                matched = name in query_tokens
+            if matched:
                 symbols.append(ticker)
-                # Stop after first good match to avoid symbol explosion
+                # Stop after first few good matches to avoid symbol explosion
                 if len(symbols) >= 3:
                     break
 
-        # Step 3: if still nothing, tokenise the uppercased query and resolve each token
+        # Step 3: if still nothing, tokenise the uppercased query and resolve each
+        # token ONLY against known symbol maps. We deliberately do NOT default an
+        # unrecognised token to `<TOKEN>.NS` — that turned words like "FIRST",
+        # "JOB", "INDIA" into bogus tickers and sent harmless questions into slow
+        # yfinance lookups. An unknown token is treated as "no symbol".
         if not symbols:
             potential_symbols = re.findall(r'\b([A-Z]{2,12})\b', query_upper)
 
@@ -264,9 +322,6 @@ Handling data errors:
                     symbols.append(nse_map[sym])
                 elif sym in known_us_tickers:
                     symbols.append(sym)
-                else:
-                    # Indian-market platform: default unrecognised tokens to .NS
-                    symbols.append(f"{sym}.NS")
 
         return list(dict.fromkeys(symbols))  # deduplicate, preserve order
 
