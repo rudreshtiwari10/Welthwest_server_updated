@@ -42,6 +42,7 @@ def _summary(report: dict) -> dict:
         "seed": run.get("seed"),
         "initial_capital": run.get("initial_capital"),
         "net_cagr": head.get("net_cagr"),
+        "net_total_return": head.get("net_total_return"),
         "gross_cagr": head.get("gross_cagr"),
         "max_drawdown": head.get("max_drawdown"),
         "sharpe": head.get("sharpe"),
@@ -149,3 +150,42 @@ def compare(run_id_a: str, run_id_b: str) -> dict:
             "to any single one. Clone a run and change one variable at a time."
         ),
     }
+
+
+# ── Ownership + leaderboard support ────────────────────────────────────────
+#
+# A run is keyed by its config fingerprint, so the first signed-in user to
+# produce a configuration owns it. Later identical runs never steal it.
+
+def annotate_run(run_id: str, fields: dict, only_if_unowned: bool = False) -> None:
+    """Merge extra fields (owner, visibility flags) into a stored run."""
+    if not run_id or not fields:
+        return
+    with _lock:
+        row = _memory.get(run_id)
+        if row is not None and not (only_if_unowned and row.get("user_id")):
+            row.update(fields)
+    col = _collection()
+    if col is None:
+        return
+    try:
+        query = {"run_id": run_id}
+        if only_if_unowned:
+            query["user_id"] = {"$in": [None, ""]}
+        col.update_one(query, {"$set": fields})
+    except Exception as exc:
+        logger.debug("backtest_india: registry annotate skipped (%s)", exc)
+
+
+def owned_runs(limit: int = 500) -> list:
+    """Runs that have an owner and are eligible for public ranking."""
+    query = {"user_id": {"$nin": [None, ""]}, "hidden_config": {"$ne": True}}
+    col = _collection()
+    if col is not None:
+        try:
+            return list(col.find(query, {"_id": 0}).sort("created_at", -1).limit(limit))
+        except Exception as exc:
+            logger.debug("backtest_india: owned_runs read skipped (%s)", exc)
+    with _lock:
+        return [dict(r) for r in _memory.values()
+                if r.get("user_id") and not r.get("hidden_config")]

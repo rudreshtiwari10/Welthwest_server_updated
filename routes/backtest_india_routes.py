@@ -15,6 +15,8 @@ GET  /api/backtest-india/presets/<key>     one preset, fully expanded
 GET  /api/backtest-india/cost-schedules    versioned Indian charge schedules
 POST /api/backtest-india/validate          static graph check, no data fetched
 POST /api/backtest-india/run               the full experiment
+GET  /api/backtest-india/leaderboard       homepage top-3 strategies + live P&L
+POST /api/backtest-india/leaderboard/<id>/run  run a ranked strategy, settings hidden
 POST /api/backtest-india/pattern-lab       forward-outcome study (separate path)
 GET  /api/backtest-india/runs              experiment registry
 GET  /api/backtest-india/runs/<run_id>     one registry entry
@@ -229,6 +231,74 @@ def run():
             "remaining": remaining,
             "limit": getattr(g, "usage_limit", None),
         }
+    _claim_ownership(report)
+    report["server_runtime_seconds"] = round(time.time() - started, 2)
+    return jsonify(report), 200
+
+
+def _requester_id():
+    try:
+        from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
+        verify_jwt_in_request(optional=True)
+        return get_jwt_identity()
+    except Exception:
+        return None
+
+
+def _claim_ownership(report: dict) -> None:
+    """Tag a signed-in user's run so it can compete on the leaderboard."""
+    user_id = _requester_id()
+    run_id = (report.get("run") or {}).get("run_id")
+    if not user_id or not run_id:
+        return
+    name = ""
+    try:
+        from bson import ObjectId
+        from database import db
+        user = db.users.find_one({"_id": ObjectId(str(user_id))},
+                                 {"name": 1, "first_name": 1, "last_name": 1,
+                                  "username": 1}) or {}
+        full = f"{user.get('first_name') or ''} {user.get('last_name') or ''}".strip()
+        name = user.get("name") or full or user.get("username") or ""
+    except Exception as exc:
+        logger.debug("backtest-india: owner lookup skipped (%s)", exc)
+    from services.backtest_india.registry import annotate_run
+    annotate_run(run_id, {"user_id": str(user_id), "owner_name": name},
+                 only_if_unowned=True)
+
+
+# ── Leaderboard (homepage) ─────────────────────────────────────────────────
+
+@backtest_india_bp.route("/leaderboard", methods=["GET"])
+def leaderboard():
+    from services.backtest_india.leaderboard import leaderboard as build
+    try:
+        return jsonify({"success": True, **build()}), 200
+    except Exception as exc:
+        logger.error("backtest-india leaderboard failed: %s", exc, exc_info=True)
+        return _fail("The leaderboard is unavailable right now.", 500)
+
+
+@backtest_india_bp.route("/leaderboard/<run_id>/run", methods=["POST"])
+@metered("backtest-beta")
+def leaderboard_run(run_id: str):
+    """Run a ranked strategy up to today. Settings stay on the server."""
+    from services.backtest_india.leaderboard import replay
+    started = time.time()
+    try:
+        report = replay(run_id)
+    except LookupError as exc:
+        return _fail(str(exc), 404)
+    except ValueError as exc:
+        return _fail(str(exc), 400)
+    except Exception as exc:
+        logger.error("backtest-india leaderboard run failed: %s", exc, exc_info=True)
+        return _fail("The strategy could not be run right now.", 500)
+    remaining = getattr(g, "usage_remaining", None)
+    if remaining is not None:
+        report["usage"] = {"feature": getattr(g, "feature_key", "backtest-beta"),
+                           "remaining": remaining,
+                           "limit": getattr(g, "usage_limit", None)}
     report["server_runtime_seconds"] = round(time.time() - started, 2)
     return jsonify(report), 200
 
@@ -278,6 +348,7 @@ def run_detail(run_id: str):
     row = get_run(run_id)
     if not row:
         return _fail("That run is no longer in the registry.", 404)
+    row = _hide_foreign_config(row)
     return jsonify({"success": True, "run": row}), 200
 
 
@@ -287,7 +358,23 @@ def compare_runs():
     a, b = request.args.get("a"), request.args.get("b")
     if not a or not b:
         return _fail("Provide two run ids as ?a=<run_id>&b=<run_id>.")
+    from services.backtest_india.registry import get_run
+    if any(_hide_foreign_config(get_run(x)).get("config_hidden") for x in (a, b)):
+        return _fail("One of these runs belongs to another user; its settings "
+                     "cannot be compared.", 403)
     return jsonify({"success": True, "comparison": compare(a, b)}), 200
+
+
+def _hide_foreign_config(row: dict) -> dict:
+    """Leaderboard strategies are run-only: only the owner sees the config."""
+    from services.backtest_india.leaderboard import is_protected
+    if not row or not is_protected(row):
+        return row or {}
+    if row.get("user_id") and str(row["user_id"]) == str(_requester_id() or ""):
+        return row
+    row = {k: v for k, v in row.items() if k not in ("config", "strategy_hash")}
+    row["config_hidden"] = True
+    return row
 
 
 # ── AI-assisted fill (optional; the manual builder never touches this) ──────
