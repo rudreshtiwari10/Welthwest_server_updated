@@ -28,6 +28,7 @@ from routes.ai_screener_routes import ai_screener_bp
 from routes.market_routes import market_bp
 from routes.welth_routes import welth_bp
 from routes.backtest_india_routes import backtest_india_bp
+from routes.product_events import product_events_bp
 from middleware.feature_limit import feature_limit, admin_required
 from database.seed_plans import initialize_premium_system
 from services.google_auth_service import GoogleAuthService
@@ -272,6 +273,9 @@ app.register_blueprint(welth_bp)
 # Register the backtesting engine (backtest_india) — the only one now; the
 # legacy /api/backtesting/* endpoints and their engine were retired.
 app.register_blueprint(backtest_india_bp)
+
+# Product usage tracking (Welth Lab, Market Regime, AI Assistant) + admin analytics
+app.register_blueprint(product_events_bp)
 
 # Register enhanced Finance AI routes
 register_finance_ai_routes(app)
@@ -670,6 +674,7 @@ def google_auth():
         return jsonify({
             "access_token": access_token,
             "refresh_token": refresh_token,
+            "is_new_user": bool(is_new_user),  # lets the client log signup vs login
             "user": {
                 "id": str(user['id']),  # Changed from '_id' to 'id'
                 "email": user['email'],

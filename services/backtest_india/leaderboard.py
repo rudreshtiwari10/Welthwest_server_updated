@@ -226,7 +226,8 @@ def leaderboard() -> dict:
             "id": run["run_id"],
             "strategy_name": run.get("strategy_name") or "Untitled strategy",
             "symbols": run.get("symbols") or [],
-            "owner": _public_name(run.get("owner_name")),
+            "owner": (run.get("owner_name") if str(run.get("user_id", "")).startswith("welthwest-research")
+                      else _public_name(run.get("owner_name"))),
             "backtest": {
                 "net_total_return": run.get("net_total_return"),
                 "net_cagr": run.get("net_cagr"),
